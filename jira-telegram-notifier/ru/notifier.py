@@ -159,20 +159,48 @@ def collect_events(
     return issue_list, comments, histories
 
 
-def is_ignored(user: dict[str, Any] | None) -> bool:
-    """
-    Проверяет, нужно ли пропустить событие от указанного пользователя
-    (чтобы не получать уведомления о собственных действиях).
-    Поддерживает username (Server/DC), email, accountId и displayName (Cloud).
-    """
-    if not JIRA_IGNORE_USER or not user:
-        return False
-    return JIRA_IGNORE_USER in {
-        user.get("name"),
-        user.get("emailAddress"),
-        user.get("accountId"),
-        user.get("displayName"),
+def _user_identifiers(user: dict[str, Any] | None) -> set[str]:
+    """Извлекает все возможные идентификаторы пользователя Jira в нижнем регистре."""
+    if not user:
+        return set()
+    return {
+        str(val).strip().casefold()
+        for field in ("name", "key", "emailAddress", "accountId", "displayName")
+        if (val := user.get(field))
     }
+
+
+def build_ignored_identifiers() -> set[str]:
+    """
+    Собирает множество идентификаторов пользователей, чьи события нужно пропускать.
+    Если JIRA_IGNORE_USER совпадает с текущим авторизованным пользователем (или задан как 'self'/'me'),
+    дополнительно подтягивает его accountId/key/displayName через /rest/api/2/myself —
+    это решает проблему Jira Cloud, где emailAddress скрыт настройками приватности.
+    """
+    if not JIRA_IGNORE_USER:
+        return set()
+
+    ignored = {part.strip().casefold() for part in JIRA_IGNORE_USER.split(",") if part.strip()}
+    jira_user = os.environ.get("JIRA_USER", "").strip().casefold()
+
+    try:
+        headers, auth = jira_headers_and_auth()
+        resp = requests.get(f"{JIRA_URL}/rest/api/2/myself", headers=headers, auth=auth, timeout=15)
+        if resp.ok:
+            my_ids = _user_identifiers(resp.json())
+            if "self" in ignored or "me" in ignored or (jira_user and jira_user in ignored) or (ignored & my_ids):
+                ignored |= my_ids
+    except requests.RequestException:
+        pass
+
+    return ignored
+
+
+def is_ignored(user: dict[str, Any] | None, ignored_ids: set[str]) -> bool:
+    """Проверяет, нужно ли пропустить событие от указанного пользователя."""
+    if not ignored_ids or not user:
+        return False
+    return bool(_user_identifiers(user) & ignored_ids)
 
 
 def main() -> None:
@@ -204,6 +232,7 @@ def main() -> None:
     last_issue_id = int(state.get("last_issue_id", 0))
     last_comment_id = int(state.get("last_comment_id", 0))
     last_history_id = int(state.get("last_history_id", 0))
+    ignored_ids = build_ignored_identifiers()
 
     # 1. Новые задачи
     for iid, issue in issue_list:
@@ -211,7 +240,7 @@ def main() -> None:
             continue
         fields = issue.get("fields", {})
         creator = fields.get("creator") or {}
-        if is_ignored(creator):
+        if is_ignored(creator, ignored_ids):
             continue
         key = issue["key"]
         summary = html.escape(fields.get("summary", ""))
@@ -229,7 +258,7 @@ def main() -> None:
         if hid <= last_history_id:
             continue
         author = h.get("author") or {}
-        if is_ignored(author):
+        if is_ignored(author, ignored_ids):
             continue
 
         changes: list[str] = []
@@ -261,7 +290,7 @@ def main() -> None:
         if cid <= last_comment_id:
             continue
         author = c.get("author") or {}
-        if is_ignored(author):
+        if is_ignored(author, ignored_ids):
             continue
         author_name = html.escape(author.get("displayName") or author.get("name") or "Unknown")
         body = html.escape(truncate(c.get("body", ""), 2500))
